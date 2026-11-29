@@ -46,10 +46,14 @@ WHISPER_MODEL = "whisper-large-v3-turbo"
 TRANSLATE_MODEL = "openai/gpt-oss-120b"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
 
-MAX_TEXT_LEN = 1500           # Maksimum yazı limiti (simvol)
+MAX_TEXT_LEN = 1500
 FREE_VOICE_LIMIT = 5
-VIP_PRICE_STARS = 100
-VIP_DAYS = 30
+
+VIP_WEEK_PRICE_STARS = 30
+VIP_WEEK_DAYS = 7
+VIP_MONTH_PRICE_STARS = 100
+VIP_MONTH_DAYS = 30
+
 MAX_FREE_VOICE_SEC = 60
 MAX_VIP_VOICE_SEC = 300
 
@@ -194,11 +198,11 @@ async def increment_voice_used(user_id: int):
             user_id,
         )
 
-async def activate_vip(user_id: int, charge_id: str, amount: int):
+async def activate_vip(user_id: int, charge_id: str, amount: int, days: int):
     u = await get_user(user_id)
     now = int(time.time())
     base = max(now, u["vip_until"])
-    new_vip = base + VIP_DAYS * 86400
+    new_vip = base + days * 86400
     async with db_pool.acquire() as conn:
         await conn.execute(
             "UPDATE translator_users SET vip_until = $1 WHERE user_id = $2",
@@ -211,6 +215,12 @@ async def activate_vip(user_id: int, charge_id: str, amount: int):
 
 def is_vip(user: dict) -> bool:
     return user["vip_until"] > int(time.time())
+
+def vip_days_left(user: dict) -> int:
+    diff = user["vip_until"] - int(time.time())
+    if diff <= 0:
+        return 0
+    return max(1, (diff + 86399) // 86400)
 
 async def save_tts_cache(text: str, lang_code: str) -> int:
     async with db_pool.acquire() as conn:
@@ -231,6 +241,12 @@ async def get_tts_cache(cache_id: int) -> Optional[tuple[str, str]]:
         return row["text"], row["lang_code"]
 
 # ================= KLAVİATURALAR =================
+def build_vip_buttons() -> list[list[InlineKeyboardButton]]:
+    return [
+        [InlineKeyboardButton(text=f"⭐ Həftəlik VIP — 7 gün ({VIP_WEEK_PRICE_STARS} ⭐️)", callback_data="buy_vip:7")],
+        [InlineKeyboardButton(text=f"💎 Aylıq VIP — 30 gün ({VIP_MONTH_PRICE_STARS} ⭐️)", callback_data="buy_vip:30")],
+    ]
+
 def build_start_keyboard(user: dict, page: int = 1) -> InlineKeyboardMarkup:
     langs = LANGUAGES_PAGE_1 if page == 1 else LANGUAGES_PAGE_2
     rows = []
@@ -250,8 +266,12 @@ def build_start_keyboard(user: dict, page: int = 1) -> InlineKeyboardMarkup:
     voice_status = "Açıq ✅" if user["voice_enabled"] else "Bağlı ❌"
     rows.append([InlineKeyboardButton(text=f"🔊 Səsli cavab (Voice): {voice_status}", callback_data=f"toggle_voice:{page}")])
 
-    vip_text = "⭐ VIP aktivdir ✅" if is_vip(user) else f"⭐ VIP Səs Paketi ({VIP_PRICE_STARS} ⭐️)"
-    rows.append([InlineKeyboardButton(text=vip_text, callback_data="buy_vip")])
+    if is_vip(user):
+        days_left = vip_days_left(user)
+        rows.append([InlineKeyboardButton(text=f"⭐ VIP aktivdir ({days_left} gün) — Uzat ➕", callback_data="vip_plans")])
+    else:
+        rows.extend(build_vip_buttons())
+
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def build_result_keyboard(cache_id: int) -> InlineKeyboardMarkup:
@@ -353,12 +373,10 @@ async def process_translation(message: Message, target_msg: Message, bot: Bot, u
             return
 
         if not vip and user["free_voice_used"] >= FREE_VOICE_LIMIT:
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"⭐ VIP Al ({VIP_PRICE_STARS} ⭐️)", callback_data="buy_vip")]
-            ])
+            kb = InlineKeyboardMarkup(inline_keyboard=build_vip_buttons())
             await message.reply(
                 "🔒 Pulsuz səsli tərcümə limitiniz (5/5) bitdi.\n"
-                "Limitsiz davam etmək üçün VIP aktivləşdirin:",
+                "Limitsiz davam etmək üçün aşağıdan VIP paketi seçin:",
                 reply_markup=kb,
             )
             return
@@ -438,7 +456,7 @@ BOT_USERNAME = ""
 
 def start_text(user: dict) -> str:
     lang_label = ALL_LANGS.get(user["lang_code"], ALL_LANGS["az"])[1]
-    remaining = "Limitsiz (VIP)" if is_vip(user) else f"{max(0, FREE_VOICE_LIMIT - user['free_voice_used'])}/{FREE_VOICE_LIMIT}"
+    remaining = f"Limitsiz (VIP — {vip_days_left(user)} gün)" if is_vip(user) else f"{max(0, FREE_VOICE_LIMIT - user['free_voice_used'])}/{FREE_VOICE_LIMIT}"
     return (
         "🌍 <b>Tərcüməçi Botuna xoş gəlmisiniz!</b>\n\n"
         f"🎯 Hazırkı diliniz: <b>{lang_label}</b>\n"
@@ -559,15 +577,29 @@ async def cb_open_settings(query: CallbackQuery):
     else:
         await query.answer(f"Dili dəyişmək üçün @{BOT_USERNAME} çatında /start yazın!", show_alert=True)
 
-@router.callback_query(F.data == "buy_vip")
+@router.callback_query(F.data == "vip_plans")
+async def cb_vip_plans(query: CallbackQuery):
+    kb = InlineKeyboardMarkup(inline_keyboard=build_vip_buttons())
+    await query.message.answer("⭐ VIP müddətini uzatmaq üçün paket seçin:", reply_markup=kb)
+    await query.answer()
+
+@router.callback_query(F.data.startswith("buy_vip:"))
 async def cb_buy_vip(query: CallbackQuery):
+    plan = query.data.split(":")[1]
+    if plan == "7":
+        days, price = VIP_WEEK_DAYS, VIP_WEEK_PRICE_STARS
+        title = "Həftəlik VIP (7 Gün)"
+    else:
+        days, price = VIP_MONTH_DAYS, VIP_MONTH_PRICE_STARS
+        title = "Aylıq VIP (30 Gün)"
+
     await query.message.answer_invoice(
-        title="VIP Səsli Tərcümə (30 Gün)",
+        title=title,
         description="Limitsiz səsli və video mesaj tərcüməsi + 5 dəqiqəyə qədər uzun səslər.",
-        payload=f"vip_30d_{query.from_user.id}",
+        payload=f"vip_{days}d_{query.from_user.id}",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="VIP 30 Gün", amount=VIP_PRICE_STARS)],
+        prices=[LabeledPrice(label=title, amount=price)],
     )
     await query.answer()
 
@@ -578,8 +610,10 @@ async def on_pre_checkout(query: PreCheckoutQuery):
 @router.message(F.successful_payment)
 async def on_successful_payment(message: Message):
     payment = message.successful_payment
-    await activate_vip(message.from_user.id, payment.telegram_payment_charge_id, payment.total_amount)
-    await message.answer("🎉 Təbriklər! <b>30 günlük VIP abunəliyiniz</b> aktivləşdi!")
+    payload = payment.invoice_payload or ""
+    days = VIP_WEEK_DAYS if payload.startswith(f"vip_{VIP_WEEK_DAYS}d_") else VIP_MONTH_DAYS
+    await activate_vip(message.from_user.id, payment.telegram_payment_charge_id, payment.total_amount, days)
+    await message.answer(f"🎉 Təbriklər! <b>{days} günlük VIP abunəliyiniz</b> aktivləşdi!")
 
 @router.callback_query(F.data.startswith("tts:"))
 async def cb_tts(query: CallbackQuery):
