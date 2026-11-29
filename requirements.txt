@@ -2,3 +2,4 @@ aiogram>=3.10.0
 groq>=0.11.0
 edge-tts>=6.1.12
 asyncpg>=0.29.0
+imageio-ffmpeg>=0.5.1
