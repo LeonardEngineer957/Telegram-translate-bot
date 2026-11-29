@@ -1,6 +1,7 @@
 import asyncio
 import html
 import io
+import logging
 import os
 import shutil
 import ssl
@@ -29,9 +30,15 @@ from aiogram.types import (
 )
 from groq import AsyncGroq
 
+# ================= LOGGING =================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("leotercumebot")
+
 # ================= AYARLAR =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-# Həm GROQ_API_KEY, həm də köhnə GEMINI_API_KEY xanasında qalmışsa oxuyur
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
@@ -39,6 +46,7 @@ WHISPER_MODEL = "whisper-large-v3-turbo"
 TRANSLATE_MODEL = "openai/gpt-oss-120b"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
 
+MAX_TEXT_LEN = 1500           # Maksimum yazı limiti (simvol)
 FREE_VOICE_LIMIT = 5
 VIP_PRICE_STARS = 100
 VIP_DAYS = 30
@@ -76,7 +84,6 @@ LANGUAGES_PAGE_2 = [
 
 ALL_LANGS = {item[0]: item for item in (LANGUAGES_PAGE_1 + LANGUAGES_PAGE_2)}
 
-# /az, /tr, /ru kimi sürətli komandalar
 QUICK_CMD_MAP = {
     "az": "az",
     "tr": "tr",
@@ -105,9 +112,6 @@ def clean_pg_dsn(url: str) -> str:
 
 async def init_db():
     global db_pool
-    if not DATABASE_URL:
-        raise ValueError("DATABASE_URL təyin edilməyib!")
-
     dsn = clean_pg_dsn(DATABASE_URL)
     ssl_ctx = ssl.create_default_context()
     db_pool = await asyncpg.create_pool(
@@ -145,9 +149,16 @@ async def init_db():
                 created_at BIGINT NOT NULL
             )
         """)
+    logger.info("Neon PostgreSQL bazasına qoşuldu.")
 
 async def get_user(user_id: int) -> dict:
     async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT user_id, lang_code, voice_enabled, free_voice_used, vip_until FROM translator_users WHERE user_id = $1",
+            user_id,
+        )
+        if row:
+            return dict(row)
         await conn.execute(
             "INSERT INTO translator_users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
             user_id,
@@ -205,7 +216,7 @@ async def save_tts_cache(text: str, lang_code: str) -> int:
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO translator_tts_cache (text, lang_code, created_at) VALUES ($1, $2, $3) RETURNING id",
-            text[:3500], lang_code, int(time.time()),
+            text[:MAX_TEXT_LEN], lang_code, int(time.time()),
         )
         return row["id"]
 
@@ -254,10 +265,22 @@ def build_result_keyboard(cache_id: int) -> InlineKeyboardMarkup:
 # ================= GROQ AI & SƏS MÜHƏRRİKİ =================
 groq_client = AsyncGroq(api_key=GROQ_API_KEY)
 
+def get_ffmpeg_path() -> Optional[str]:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
 async def translate_text_groq(text: str, target_lang_name: str) -> str:
     sys_prompt = (
-        f"You are an expert, natural translator. Translate the user's message into {target_lang_name}. "
-        f"Preserve slang, tone, and exact meaning (including speech-to-text typos if obvious from context). "
+        f"You are a native, fluent translator into {target_lang_name}. "
+        f"Translate the user's message naturally and idiomatically into {target_lang_name} — "
+        f"NEVER translate word-for-word when a natural spoken phrasing exists. "
+        f"Preserve slang, emotion, tone, and real meaning accurately (fixing obvious speech-to-text typos from context). "
         f"Output ONLY the final translated text without quotes, notes, or explanations."
     )
     for model_id in (TRANSLATE_MODEL, FALLBACK_MODEL):
@@ -273,7 +296,8 @@ async def translate_text_groq(text: str, target_lang_name: str) -> str:
             result = (resp.choices[0].message.content or "").strip()
             if result:
                 return result
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Model {model_id} xətası: {e}")
             if model_id == FALLBACK_MODEL:
                 raise
     return ""
@@ -291,12 +315,13 @@ async def generate_tts_file(text: str, lang_code: str) -> tuple[str, bool]:
     mp3_path = os.path.join(tmp_dir, "tts.mp3")
     ogg_path = os.path.join(tmp_dir, "tts.ogg")
 
-    communicate = edge_tts.Communicate(text[:1500], voice_name)
+    communicate = edge_tts.Communicate(text[:MAX_TEXT_LEN], voice_name)
     await communicate.save(mp3_path)
 
-    if shutil.which("ffmpeg"):
+    ffmpeg_exe = get_ffmpeg_path()
+    if ffmpeg_exe:
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", mp3_path, "-c:a", "libopus", "-b:a", "48k", ogg_path,
+            ffmpeg_exe, "-y", "-i", mp3_path, "-c:a", "libopus", "-b:a", "48k", ogg_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -309,7 +334,8 @@ async def generate_tts_file(text: str, lang_code: str) -> tuple[str, bool]:
 
 # ================= ORTAQ TƏRCÜMƏ FUNKSİYASI =================
 async def process_translation(message: Message, target_msg: Message, bot: Bot, user: dict, lang_code: str):
-    _, lang_label, lang_en_name, _ = ALL_LANGS.get(lang_code, ALL_LANGS["az"])
+    lang_info = ALL_LANGS.get(lang_code, ALL_LANGS["az"])
+    _, lang_label, lang_en_name, _ = lang_info
     flag_only = lang_label.split(" ")[0]
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
 
@@ -356,11 +382,11 @@ async def process_translation(message: Message, target_msg: Message, bot: Bot, u
                 await wait_msg.edit_text("⚠️ Səs aydın eşidilmədi, zəhmət olmasa yenidən cəhd edin.")
                 return
 
-            translated = await translate_text_groq(transcript, lang_en_name)
+            translated = await translate_text_groq(transcript[:MAX_TEXT_LEN], lang_en_name)
             if not vip:
                 await increment_voice_used(user["user_id"])
 
-            cache_id = await save_tts_cache(translated, lang_code)
+            cache_id = await save_tts_cache(translated, lang_info[0])
             await wait_msg.edit_text(
                 f"{flag_only} <b>Tərcümə:</b>\n{html.escape(translated)}",
                 reply_markup=build_result_keyboard(cache_id),
@@ -369,34 +395,42 @@ async def process_translation(message: Message, target_msg: Message, bot: Bot, u
             if user["voice_enabled"]:
                 file_path = None
                 try:
-                    file_path, is_ogg = await generate_tts_file(translated, lang_code)
+                    file_path, is_ogg = await generate_tts_file(translated, lang_info[0])
                     if is_ogg:
                         await wait_msg.reply_voice(FSInputFile(file_path))
                     else:
                         await wait_msg.reply_audio(FSInputFile(file_path), title="Translation")
+                except Exception as tts_err:
+                    logger.error(f"Avtomatik TTS xətası: {tts_err}")
                 finally:
                     if file_path and os.path.exists(file_path):
                         shutil.rmtree(os.path.dirname(file_path), ignore_errors=True)
         except Exception as e:
-            await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:150])}")
+            logger.exception("Səs tərcüməsi xətası")
+            await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:120])}")
         return
 
-    source_text = target_msg.text or target_msg.caption
+    source_text = (target_msg.text or target_msg.caption or "").strip()
     if not source_text:
         if not is_group:
             await message.reply("Zəhmət olmasa tərcümə üçün mətn və ya səsli mesaj göndərin.")
         return
 
+    if len(source_text) > MAX_TEXT_LEN:
+        await message.reply(f"⚠️ Mətn çox uzundur (Maksimum {MAX_TEXT_LEN} simvol). Zəhmət olmasa hissə-hissə göndərin.")
+        return
+
     wait_msg = await message.reply("⏳ <i>Tərcümə olunur...</i>")
     try:
         translated = await translate_text_groq(source_text, lang_en_name)
-        cache_id = await save_tts_cache(translated, lang_code)
+        cache_id = await save_tts_cache(translated, lang_info[0])
         await wait_msg.edit_text(
             f"{flag_only} <b>Tərcümə:</b>\n{html.escape(translated)}",
             reply_markup=build_result_keyboard(cache_id),
         )
     except Exception as e:
-        await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:150])}")
+        logger.exception("Mətn tərcüməsi xətası")
+        await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:120])}")
 
 # ================= BOT HANDLERLƏRİ =================
 router = Router()
@@ -425,7 +459,6 @@ async def cmd_start(message: Message):
 async def cmd_paysupport(message: Message):
     await message.answer("💳 Ödənişlə bağlı suallarınız üçün adminlə əlaqə saxlayın.")
 
-# /az, /tr, /ru, /en, /ng və s. sürətli bayraq komandaları
 @router.message(Command(*QUICK_CMD_MAP.keys()))
 async def cmd_quick_translate(message: Message, bot: Bot):
     if not message.from_user:
@@ -440,10 +473,14 @@ async def cmd_quick_translate(message: Message, bot: Bot):
 
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
+        inline_text = parts[1].strip()
+        if len(inline_text) > MAX_TEXT_LEN:
+            await message.reply(f"⚠️ Mətn çox uzundur (Maksimum {MAX_TEXT_LEN} simvol).")
+            return
         _, lang_label, lang_en_name, _ = ALL_LANGS[lang_code]
         wait_msg = await message.reply("⏳ <i>Tərcümə olunur...</i>")
         try:
-            translated = await translate_text_groq(parts[1].strip(), lang_en_name)
+            translated = await translate_text_groq(inline_text, lang_en_name)
             cache_id = await save_tts_cache(translated, lang_code)
             flag_only = lang_label.split(" ")[0]
             await wait_msg.edit_text(
@@ -451,7 +488,8 @@ async def cmd_quick_translate(message: Message, bot: Bot):
                 reply_markup=build_result_keyboard(cache_id),
             )
         except Exception as e:
-            await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:150])}")
+            logger.exception("Sürətli komanda xətası")
+            await wait_msg.edit_text(f"⚠️ Xəta baş verdi: {html.escape(str(e)[:120])}")
         return
 
     await set_user_lang(message.from_user.id, lang_code)
@@ -463,7 +501,11 @@ async def cmd_quick_translate(message: Message, bot: Bot):
 
 @router.callback_query(F.data.startswith("page:"))
 async def cb_page(query: CallbackQuery):
-    page = int(query.data.split(":")[1])
+    try:
+        page = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        await query.answer()
+        return
     user = await get_user(query.from_user.id)
     try:
         await query.message.edit_reply_markup(reply_markup=build_start_keyboard(user, page=page))
@@ -473,18 +515,33 @@ async def cb_page(query: CallbackQuery):
 
 @router.callback_query(F.data.startswith("lang:"))
 async def cb_set_lang(query: CallbackQuery):
-    _, code, page_str = query.data.split(":")
+    parts = query.data.split(":")
+    if len(parts) < 3:
+        await query.answer()
+        return
+    code, page_str = parts[1], parts[2]
+    if code not in ALL_LANGS:
+        await query.answer("⚠️ Bu dil köhnəlib, /start ilə yeniləyin.", show_alert=True)
+        return
+    try:
+        page = int(page_str)
+    except ValueError:
+        page = 1
+
     await set_user_lang(query.from_user.id, code)
     user = await get_user(query.from_user.id)
     try:
-        await query.message.edit_text(start_text(user), reply_markup=build_start_keyboard(user, page=int(page_str)))
+        await query.message.edit_text(start_text(user), reply_markup=build_start_keyboard(user, page=page))
     except TelegramBadRequest:
         pass
-    await query.answer(f"✅ Dil seçildi: {ALL_LANGS[code][1]}. İndi mətn və ya səs atın!", show_alert=False)
+    await query.answer(f"✅ Dil seçildi: {ALL_LANGS[code][1]}. İndi mətn və ya səs atın!")
 
 @router.callback_query(F.data.startswith("toggle_voice:"))
 async def cb_toggle_voice(query: CallbackQuery):
-    page = int(query.data.split(":")[1])
+    try:
+        page = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        page = 1
     enabled = await toggle_user_voice(query.from_user.id)
     user = await get_user(query.from_user.id)
     try:
@@ -526,7 +583,12 @@ async def on_successful_payment(message: Message):
 
 @router.callback_query(F.data.startswith("tts:"))
 async def cb_tts(query: CallbackQuery):
-    cache_id = int(query.data.split(":")[1])
+    try:
+        cache_id = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        await query.answer()
+        return
+
     cached = await get_tts_cache(cache_id)
     if not cached:
         await query.answer("Bu mətn köhnəlib, yenidən tərcümə edin.", show_alert=True)
@@ -541,7 +603,8 @@ async def cb_tts(query: CallbackQuery):
             await query.message.reply_voice(FSInputFile(file_path))
         else:
             await query.message.reply_audio(FSInputFile(file_path), title="Voice Translation")
-    except Exception:
+    except Exception as e:
+        logger.exception(f"TTS düyməsi xətası: {e}")
         await query.message.reply("⚠️ Səs hazırlanarkən xəta baş verdi.")
     finally:
         if file_path and os.path.exists(file_path):
@@ -577,10 +640,17 @@ async def start_web_server():
     port = int(os.getenv("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"Web server port {port} üzərində işə düşdü.")
+    logger.info(f"Web server port {port} üzərində işə düşdü.")
 
 async def main():
     global BOT_USERNAME
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN təyin edilməyib!")
+    if not GROQ_API_KEY:
+        raise ValueError("GROQ_API_KEY təyin edilməyib!")
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL təyin edilməyib!")
+
     await init_db()
     await start_web_server()
 
@@ -589,7 +659,6 @@ async def main():
     me = await bot.get_me()
     BOT_USERNAME = me.username
 
-    # Telegram-da [/] menyusunda bayraqlı sürətli komandaları quraşdırır
     await bot.set_my_commands([
         BotCommand(command="start", description="⚙️ Bütün dillər və Voice ayarları"),
         BotCommand(command="az", description="🇦🇿 Azərbaycanca çevir"),
@@ -604,7 +673,7 @@ async def main():
         BotCommand(command="de", description="🇩🇪 Almanca çevir"),
     ])
 
-    print(f"Bot işə düşdü: @{BOT_USERNAME}")
+    logger.info(f"Bot işə düşdü: @{BOT_USERNAME} (FFmpeg: {bool(get_ffmpeg_path())})")
     dp = Dispatcher()
     dp.include_router(router)
     try:
